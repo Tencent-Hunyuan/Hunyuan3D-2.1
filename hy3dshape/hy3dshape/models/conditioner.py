@@ -55,6 +55,27 @@ def get_1d_sincos_pos_embed_from_grid(embed_dim, pos):
     return np.concatenate([emb_sin, emb_cos], axis=1)
 
 
+# transformers 5 renamed DINOv2's attention layers (attention.attention.query -> attention.q_proj, ...).
+# The released checkpoints use the old names. from_pretrained renames them on load, but these weights go
+# through nn.Module.load_state_dict, which does not, so rename them here.
+_DINOV2_RENAMES = (
+    (".attention.attention.query.", ".attention.q_proj."),
+    (".attention.attention.key.", ".attention.k_proj."),
+    (".attention.attention.value.", ".attention.v_proj."),
+    (".attention.output.dense.", ".attention.o_proj."),
+)
+
+
+def _rename_old_dinov2_keys(state_dict, prefix, *args):
+    for key in list(state_dict):
+        if not key.startswith(prefix):
+            continue
+        for old, new in _DINOV2_RENAMES:
+            if old in key:
+                state_dict[key.replace(old, new)] = state_dict.pop(key)
+                break
+
+
 class ImageEncoder(nn.Module):
     def __init__(
         self,
@@ -131,6 +152,11 @@ class DinoImageEncoder(ImageEncoder):
     MODEL_CONFIG_CLASS = Dinov2Config
     mean = [0.485, 0.456, 0.406]
     std = [0.229, 0.224, 0.225]
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if hasattr(self.model.encoder.layer[0].attention, "q_proj"):
+            self.model._register_load_state_dict_pre_hook(_rename_old_dinov2_keys)
 
 
 class DinoImageEncoderMV(DinoImageEncoder):
