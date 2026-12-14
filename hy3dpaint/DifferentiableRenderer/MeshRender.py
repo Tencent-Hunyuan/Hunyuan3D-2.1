@@ -826,10 +826,10 @@ class MeshRender:
         Returns:
             Tuple of (vertex_positions, face_indices, uv_coordinates, uv_indices)
         """
-        vtx_pos = self.vtx_pos.cpu().numpy()
-        pos_idx = self.pos_idx.cpu().numpy()
-        vtx_uv = self.vtx_uv.cpu().numpy()
-        uv_idx = self.uv_idx.cpu().numpy()
+        vtx_pos = self.vtx_pos.cpu().numpy().copy()
+        pos_idx = self.pos_idx.cpu().numpy().copy()
+        vtx_uv = self.vtx_uv.cpu().numpy().copy()
+        uv_idx = self.uv_idx.cpu().numpy().copy()
 
         # 坐标变换的逆变换
         if not normalize:
