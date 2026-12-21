@@ -111,10 +111,8 @@ class ModelWorker:
         conf.multiview_cfg_path = "hy3dpaint/cfgs/hunyuan-paint-pbr.yaml"
         conf.custom_pipeline = "hy3dpaint/hunyuanpaintpbr"
         self.paint_pipeline = Hunyuan3DPaintPipeline(conf)
-        # clean cache in save_dir
-        for file in os.listdir(self.save_dir):
-            os.remove(os.path.join(self.save_dir, file))
-            
+        os.makedirs(self.save_dir, exist_ok=True)
+
     def get_queue_length(self):
         """
         Get the current queue length for model processing.

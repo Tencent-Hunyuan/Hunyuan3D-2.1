@@ -12,219 +12,179 @@
 # fine-tuning enabling code and other elements of the foregoing made publicly available
 # by Tencent in accordance with TENCENT HUNYUAN COMMUNITY LICENSE AGREEMENT.
 
-"""
-A model worker executes the model.
-"""
+"""HTTP API for Hunyuan3D model generation."""
 import argparse
 import asyncio
-import base64
-import logging
 import os
-import sys
-import threading
-import traceback
-import uuid
-from typing import Optional
+from contextlib import asynccontextmanager
+from uuid import UUID
 
-import torch
 import uvicorn
-from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, FileResponse
+from fastapi import APIRouter, Depends, FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.security import HTTPBearer
+from starlette.concurrency import run_in_threadpool
 
-# Import from root-level modules
-from api_models import GenerationRequest, GenerationResponse, StatusResponse, HealthResponse
-from logger_utils import build_logger
-from constants import (
-    SERVER_ERROR_MSG, DEFAULT_SAVE_DIR, API_TITLE, API_DESCRIPTION, 
-    API_VERSION, API_CONTACT, API_LICENSE_INFO, API_TAGS_METADATA
-)
-from model_worker import ModelWorker
-
-# Global variables
-SAVE_DIR = DEFAULT_SAVE_DIR
-worker_id = str(uuid.uuid4())[:6]
-logger = build_logger("controller", f"{SAVE_DIR}/controller.log")
-
-# Global worker and semaphore instances
-worker = None
-model_semaphore = None
+from api_jobs import JobBusy, JobFailed, JobNotFound, JobService
+from api_models import APIError, GenerationRequest, GenerationResponse, HealthResponse, StatusResponse
+from api_security import install_security, normalize_image, validate_api_key
+from constants import (API_CONTACT, API_DESCRIPTION, API_LICENSE_INFO, API_TAGS_METADATA,
+                       API_TITLE, API_VERSION, DEFAULT_SAVE_DIR)
 
 
-app = FastAPI(
-    title=API_TITLE,
-    description=API_DESCRIPTION,
-    version=API_VERSION,
-    contact=API_CONTACT,
-    license_info=API_LICENSE_INFO,
-    tags_metadata=API_TAGS_METADATA
-)
-
-# Add CORS middleware
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+GLB_MEDIA_TYPE = 'model/gltf-binary'
 
 
-@app.post("/generate", tags=["generation"])
-async def generate_3d_model(request: GenerationRequest):
-    """
-    Generate a 3D model from an input image.
-    
-    This endpoint takes an image and generates a 3D model with optional textures.
-    The generation process includes background removal, mesh generation, and optional texture mapping.
-    
-    Returns:
-        FileResponse: The generated 3D model file (GLB or OBJ format)
-    """
-    logger.info("Worker generating...")
-    
-    # Convert Pydantic model to dict for compatibility
-    params = request.dict()
-    
-    uid = uuid.uuid4()
-    try:
-        file_path, uid = worker.generate(uid, params)
-        return FileResponse(file_path)
-    except ValueError as e:
-        traceback.print_exc()
-        logger.error(f"Caught ValueError: {e}")
-        ret = {
-            "text": SERVER_ERROR_MSG,
-            "error_code": 1,
-        }
-        return JSONResponse(ret, status_code=404)
-    except torch.cuda.CudaError as e:
-        logger.error(f"Caught torch.cuda.CudaError: {e}")
-        ret = {
-            "text": SERVER_ERROR_MSG,
-            "error_code": 1,
-        }
-        return JSONResponse(ret, status_code=404)
-    except Exception as e:
-        logger.error(f"Caught Unknown Error: {e}")
-        traceback.print_exc()
-        ret = {
-            "text": SERVER_ERROR_MSG,
-            "error_code": 1,
-        }
-        return JSONResponse(ret, status_code=404)
+class _ModelDownload(StreamingResponse):
+    """Stream from the verified file handle, including on platforms without sendfile."""
 
+    def __init__(self, model):
+        self.model = model
+        super().__init__(iter(lambda: model.read(64 * 1024), b''), media_type=GLB_MEDIA_TYPE,
+                         headers={'Content-Length': str(os.fstat(model.fileno()).st_size)})
 
-@app.post("/send", response_model=GenerationResponse, tags=["generation"])
-async def send_generation_task(request: GenerationRequest):
-    """
-    Send a 3D generation task to be processed asynchronously.
-    
-    This endpoint starts the generation process in the background and returns a task ID.
-    Use the /status/{uid} endpoint to check the progress and retrieve the result.
-    
-    Returns:
-        GenerationResponse: Contains the unique task identifier
-    """
-    logger.info("Worker send...")
-    
-    # Convert Pydantic model to dict for compatibility
-    params = request.dict()
-    
-    uid = uuid.uuid4()
-    try:
-        threading.Thread(target=worker.generate, args=(uid, params,)).start()
-        ret = {"uid": str(uid)}
-        return JSONResponse(ret, status_code=200)
-    except Exception as e:
-        logger.error(f"Failed to start generation thread: {e}")
-        ret = {"error": "Failed to start generation"}
-        return JSONResponse(ret, status_code=500)
-
-
-@app.get("/health", response_model=HealthResponse, tags=["status"])
-async def health_check():
-    """
-    Health check endpoint to verify the service is running.
-    
-    Returns:
-        HealthResponse: Service health status and worker identifier
-    """
-    return JSONResponse({"status": "healthy", "worker_id": worker_id}, status_code=200)
-
-
-@app.get("/status/{uid}", response_model=StatusResponse, tags=["status"])
-async def status(uid: str):
-    """
-    Check the status of a generation task.
-    
-    Args:
-        uid: The unique identifier of the generation task
-        
-    Returns:
-        StatusResponse: Current status of the task and result if completed
-    """
-    # Check for textured file first (preferred output)
-    textured_file_path = os.path.join(SAVE_DIR, f'{uid}_textured.glb')
-    initial_file_path = os.path.join(SAVE_DIR, f'{uid}_initial.glb')
-    
-    #print(f"Checking files: {textured_file_path} ({os.path.exists(textured_file_path)}), {initial_file_path} ({os.path.exists(initial_file_path)})")
-    
-    # If textured file exists, generation is complete
-    if os.path.exists(textured_file_path):
+    async def __call__(self, scope, receive, send):
         try:
-            base64_str = base64.b64encode(open(textured_file_path, 'rb').read()).decode()
-            response = {'status': 'completed', 'model_base64': base64_str}
-            return JSONResponse(response, status_code=200)
-        except Exception as e:
-            logger.error(f"Error reading file {textured_file_path}: {e}")
-            response = {'status': 'error', 'message': 'Failed to read generated file'}
-            return JSONResponse(response, status_code=500)
-    
-    # If only initial file exists, texturing is in progress
-    elif os.path.exists(initial_file_path):
-        response = {'status': 'texturing'}
-        return JSONResponse(response, status_code=200)
-    
-    # If no files exist, still processing
-    else:
-        response = {'status': 'processing'}
-        return JSONResponse(response, status_code=200)
+            await super().__call__(scope, receive, send)
+        finally:
+            self.model.close()
 
 
-if __name__ == "__main__":
+_INPUT_ERRORS = {code: {'model': APIError, 'description': description} for code, description in (
+    (413, 'Input size limit exceeded'), (429, 'Generation capacity or rate limit reached'))}
+
+
+def create_app(*, api_key=None, cache_path=DEFAULT_SAVE_DIR, worker_factory=None, worker_options=None,
+               concurrency=1, queue_size=4, rate_per_minute=30, origins=(),
+               max_body_bytes=16 * 1024**2, max_image_pixels=16 * 1024**2, enable_docs=False):
+    key = os.environ.get('HY3D_API_KEY', '') if api_key is None else api_key
+    validate_api_key(key)
+    if min(concurrency, rate_per_minute, max_body_bytes, max_image_pixels) < 1 or queue_size < 0:
+        raise ValueError('API limits must be positive (queue size may be zero)')
+    if worker_factory is None and concurrency != 1:
+        raise ValueError('The built-in renderer shares mutable state; use one generation slot per model instance')
+
+    @asynccontextmanager
+    async def lifespan(app):
+        jobs = JobService(cache_path, concurrency, queue_size, rate_per_minute)
+        try:
+            if worker_factory is None:
+                from model_worker import ModelWorker
+                worker = ModelWorker(save_dir=str(jobs.output_dir), **(worker_options or {}))
+            else:
+                worker = worker_factory(jobs.output_dir)
+            app.state.jobs, app.state.worker = jobs, worker
+            yield
+        finally:
+            await run_in_threadpool(jobs.close)
+
+    app = FastAPI(title=API_TITLE, description=API_DESCRIPTION, version=API_VERSION,
+                  contact=API_CONTACT, license_info=API_LICENSE_INFO, openapi_tags=API_TAGS_METADATA,
+                  openapi_url='/openapi.json' if enable_docs else None, lifespan=lifespan)
+    install_security(app, key, list(origins), max_body_bytes, docs_enabled=enable_docs,
+                     max_inflight_requests=concurrency + queue_size)
+    # The middleware authenticates before body parsing; this dependency documents the scheme.
+    api = APIRouter(dependencies=[Depends(HTTPBearer(auto_error=False))], responses={
+        401: {'model': APIError, 'description': 'Missing or invalid bearer key'},
+        422: {'model': APIError, 'description': 'Invalid request parameters or image'},
+    })
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_request(request, exc):
+        # In particular, do not echo Base64 images or an entire malformed request body.
+        detail = 'Invalid request parameters'
+        if any(error['loc'] == ('body', 'image') and error['type'] == 'string_type' for error in exc.errors()):
+            detail = 'image must be one Base64 encoded reference image, not a collection of views'
+        return JSONResponse({'detail': detail}, status_code=422)
+
+    @app.exception_handler(JobBusy)
+    async def busy(request, exc):
+        return JSONResponse({'detail': 'Too many generation requests; try again later'}, status_code=429)
+
+    @app.exception_handler(JobNotFound)
+    async def not_found(request, exc):
+        return JSONResponse({'detail': 'Task not found'}, status_code=404)
+
+    @app.exception_handler(JobFailed)
+    async def failed(request, exc):
+        return JSONResponse({'status': 'error', 'message': 'Could not generate or read the model'}, status_code=500)
+
+    def prepare(params):
+        params['image'] = normalize_image(params['image'], max_image_pixels)
+        return params
+
+    def submit(request, generation):
+        return app.state.jobs.submit(app.state.worker, request.state.owner, generation.model_dump(), prepare)
+
+    @api.post('/generate', tags=['generation'], response_class=StreamingResponse, responses={
+        **_INPUT_ERRORS,
+        200: {'content': {GLB_MEDIA_TYPE: {'schema': {'type': 'string', 'format': 'binary'}}}},
+        500: {'model': StatusResponse, 'description': 'Generation or download failed'},
+    })
+    async def generate_3d_model(request: Request, generation: GenerationRequest):
+        """Wait for generation and return the model file."""
+        uid, future = await run_in_threadpool(submit, request, generation)
+        await asyncio.shield(asyncio.wrap_future(future))
+        model = await run_in_threadpool(app.state.jobs.open_result, UUID(uid), request.state.owner)
+        return _ModelDownload(model)
+
+    @api.post('/send', response_model=GenerationResponse, tags=['generation'], responses=_INPUT_ERRORS)
+    def send_generation_task(request: Request, generation: GenerationRequest):
+        """Submit a generation task and return its UID without waiting for the GPU."""
+        uid, _ = submit(request, generation)
+        return {'uid': uid}
+
+    @api.get('/status/{uid}', response_model=StatusResponse, response_model_exclude_none=True, tags=['status'],
+             responses={404: {'model': APIError, 'description': 'Unknown or inaccessible task'}})
+    def status(request: Request, uid: UUID):
+        """Return the caller's task status and, once complete, its model."""
+        return app.state.jobs.status(uid, request.state.owner)
+
+    @app.get('/health', response_model=HealthResponse, tags=['status'])
+    async def health_check():
+        return {'status': 'healthy'}
+
+    app.include_router(api)
+    return app
+
+
+def __getattr__(name):
+    # Keep `uvicorn api_server:app` compatible without configuring anything on import.
+    if name == 'app':
+        globals()['app'] = instance = create_app()
+        return instance
+    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
+
+
+if __name__ == '__main__':
     parser = argparse.ArgumentParser()
-    parser.add_argument("--host", type=str, default="0.0.0.0")
-    parser.add_argument("--port", type=int, default=8081)
-    parser.add_argument("--model_path", type=str, default='tencent/Hunyuan3D-2.1')
-    parser.add_argument("--subfolder", type=str, default='hunyuan3d-dit-v2-1')
-    parser.add_argument("--device", type=str, default="cuda")
-    parser.add_argument('--mc_algo', type=str, default='mc')
-    parser.add_argument("--limit-model-concurrency", type=int, default=5)
+    parser.add_argument('--host', default='127.0.0.1')
+    parser.add_argument('--port', type=int, default=8081)
+    parser.add_argument('--model_path', default='tencent/Hunyuan3D-2.1')
+    parser.add_argument('--subfolder', default='hunyuan3d-dit-v2-1')
+    parser.add_argument('--device', default='cuda')
+    parser.add_argument('--mc_algo', default='mc')
+    parser.add_argument('--limit-model-concurrency', type=int, default=1)
+    parser.add_argument('--queue-size', type=int, default=4)
+    parser.add_argument('--rate-per-minute', type=int, default=30)
+    parser.add_argument('--max-body-bytes', type=int, default=16 * 1024**2)
+    parser.add_argument('--max-image-pixels', type=int, default=16 * 1024**2)
+    parser.add_argument('--cors-origin', action='append', default=[])
+    parser.add_argument('--enable-docs', action='store_true')
     parser.add_argument('--enable_flashvdm', action='store_true')
     parser.add_argument('--compile', action='store_true')
     parser.add_argument('--low_vram_mode', action='store_true')
-    parser.add_argument('--cache-path', type=str, default='./gradio_cache')
+    parser.add_argument('--cache-path', default=DEFAULT_SAVE_DIR)
     args = parser.parse_args()
-    logger.info(f"args: {args}")
 
-    # Update SAVE_DIR based on cache-path argument
-    SAVE_DIR = args.cache_path
-    os.makedirs(SAVE_DIR, exist_ok=True)
-    
-
-    model_semaphore = asyncio.Semaphore(args.limit_model_concurrency)
-
-    worker = ModelWorker(
-        model_path=args.model_path, 
-        subfolder=args.subfolder,
-        device=args.device, 
-        low_vram_mode=args.low_vram_mode,
-        worker_id=worker_id,
-        model_semaphore=model_semaphore,
-        save_dir=SAVE_DIR,
-        mc_algo=args.mc_algo,
-        enable_flashvdm=args.enable_flashvdm,
-        compile=args.compile
-    )
-    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+    worker_options = {name: getattr(args, name) for name in
+                      ('model_path', 'subfolder', 'device', 'low_vram_mode', 'mc_algo', 'enable_flashvdm', 'compile')}
+    try:
+        app = create_app(cache_path=args.cache_path, worker_options=worker_options,
+                         concurrency=args.limit_model_concurrency, queue_size=args.queue_size,
+                         rate_per_minute=args.rate_per_minute, max_body_bytes=args.max_body_bytes,
+                         max_image_pixels=args.max_image_pixels, origins=args.cors_origin, enable_docs=args.enable_docs)
+    except ValueError as exc:
+        parser.error(str(exc))
+    uvicorn.run(app, host=args.host, port=args.port, log_level='info')

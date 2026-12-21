@@ -19,13 +19,13 @@ import trimesh
 import numpy as np
 from PIL import Image
 from typing import List
-from DifferentiableRenderer.MeshRender import MeshRender
+from DifferentiableRenderer.MeshRender import MeshRender, require_mesh_inpaint
 from utils.simplify_mesh_utils import remesh_mesh
 from utils.multiview_utils import multiviewDiffusionNet
 from utils.pipeline_utils import ViewProcessor
 from utils.image_super_utils import imageSuperNet
 from utils.uvwrap_utils import mesh_uv_wrap
-from DifferentiableRenderer.mesh_utils import convert_obj_to_glb
+from DifferentiableRenderer.mesh_utils import convert_obj_to_glb, require_bpy
 import warnings
 
 warnings.filterwarnings("ignore")
@@ -72,6 +72,19 @@ class Hunyuan3DPaintPipeline:
 
     def __init__(self, config=None) -> None:
         self.config = config if config is not None else Hunyuan3DPaintConfig()
+        # Check both native extensions before allocating models or starting inference.
+        require_mesh_inpaint()
+        if self.config.raster_mode == "cr":
+            try:
+                # The unbuilt source directory can import as an empty namespace package.
+                from custom_rasterizer import rasterize, interpolate
+            except (ImportError, OSError) as exc:
+                raise ImportError(
+                    "Texture rendering requires custom_rasterizer and its CUDA kernel. "
+                    "Install CUDA-enabled torch and a matching CUDA toolkit, then run "
+                    "'python -m pip install --no-build-isolation ./hy3dpaint/custom_rasterizer' "
+                    "in the inference Python environment."
+                ) from exc
         self.models = {}
         self.stats_logs = {}
         self.render = MeshRender(
@@ -92,6 +105,8 @@ class Hunyuan3DPaintPipeline:
     @torch.no_grad()
     def __call__(self, mesh_path=None, image_path=None, output_mesh_path=None, use_remesh=True, save_glb=True):
         """Generate texture for 3D mesh using multiview diffusion"""
+        if save_glb:
+            require_bpy()  # Fail before remeshing or diffusion, not at export time.
         # Ensure image_prompt is a list
         if isinstance(image_path, str):
             image_prompt = Image.open(image_path)

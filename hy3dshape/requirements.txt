@@ -6,7 +6,8 @@ einops
 opencv-python
 numpy
 torch
-transformers
+# Keep the released DINOv2 conditioner checkpoint keys compatible with the root install.
+transformers==4.46.0
 torchvision
 #taming-transformers-rom1504
 #ConfigArgParse

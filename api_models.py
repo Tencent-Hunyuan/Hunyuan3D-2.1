@@ -1,15 +1,19 @@
 """
 Pydantic models for Hunyuan3D API server.
 """
-from typing import Optional, Literal
+from typing import Optional
 from pydantic import BaseModel, Field
 
 
+class APIError(BaseModel):
+    detail: str
+
+
 class GenerationRequest(BaseModel):
-    """Request model for 3D generation API"""
+    """Only image controls the bundled worker. Other fields are accepted for compatibility."""
     image: str = Field(
         ..., 
-        description="Base64 encoded input image for 3D generation",
+        description="One Base64 encoded reference image per object; the released shape model does not combine views.",
         example="iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAEElEQVR4nGP8z4AATAxEcQAz0QEHOoQ+uAAAAABJRU5ErkJggg=="
     )
     remove_background: bool = Field(
@@ -79,4 +83,3 @@ class StatusResponse(BaseModel):
 class HealthResponse(BaseModel):
     """Response model for health check"""
     status: str = Field(..., description="Health status")
-    worker_id: str = Field(..., description="Worker identifier") 

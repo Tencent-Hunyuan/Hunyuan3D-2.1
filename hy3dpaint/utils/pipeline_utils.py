@@ -109,19 +109,10 @@ class ViewProcessor:
         return selected_camera_elevs, selected_camera_azims, selected_view_weights
 
     def bake_from_multiview(self, views, camera_elevs, camera_azims, view_weights):
-        project_textures, project_weighted_cos_maps = [], []
-        project_boundary_maps = []
-
-        for view, camera_elev, camera_azim, weight in zip(views, camera_elevs, camera_azims, view_weights):
-            project_texture, project_cos_map, project_boundary_map = self.render.back_project(
-                view, camera_elev, camera_azim
-            )
-            project_cos_map = weight * (project_cos_map**self.config.bake_exp)
-            project_textures.append(project_texture)
-            project_weighted_cos_maps.append(project_cos_map)
-            project_boundary_maps.append(project_boundary_map)
-            texture, ori_trust_map = self.render.fast_bake_texture(project_textures, project_weighted_cos_maps)
-        return texture, ori_trust_map > 1e-8
+        # Individual views are HWC here; bake_texture also accepts a standalone BCHW batch.
+        if isinstance(views, torch.Tensor):
+            views = views.unbind()
+        return self.render.bake_texture(views, camera_elevs, camera_azims, exp=self.config.bake_exp, weights=view_weights)
 
     def texture_inpaint(self, texture, mask, defualt=None):
         if defualt is not None:

@@ -52,8 +52,8 @@ psutil==6.0.0
 # GPU Computing (requires CUDA)
 cupy-cuda12x==13.4.1
 
-# Blender
-bpy==4.0
+# Optional Blender GLB conversion uses bpy==4.0.0 from Blender's archive.
+# See README > Install Requirements; shape and textured OBJ output do not need it.
 
 # ONNX Runtime
 onnxruntime==1.16.3

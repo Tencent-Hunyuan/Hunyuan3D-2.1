@@ -92,42 +92,69 @@ It takes 10 GB VRAM for shape generation, 21GB for texture generation and 29GB f
 Hunyuan3D 2.1 supports Macos, Windows, Linux. You may follow the next steps to use Hunyuan3D 2.1 via:
 
 ### Install Requirements
-We test our model with Python 3.10 and PyTorch 2.5.1+cu124.
+Use the same activated **CPython 3.10** environment for installation, compilation and inference. The tested PyTorch version is 2.5.1+cu124. From the repository root:
+
 ```bash
-pip install torch==2.5.1 torchvision==0.20.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cu124
-pip install -r requirements.txt
+python -m pip install torch==2.5.1 torchvision==0.20.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cu124
+python -m pip install -r requirements.txt
+```
 
-cd hy3dpaint/custom_rasterizer
-pip install -e .
-cd ../..
-cd hy3dpaint/DifferentiableRenderer
-bash compile_mesh_painter.sh
-cd ../..
+**Shape-only inference** does not need Blender, the two paint extensions or the Real-ESRGAN checkpoint. For **texture generation**, install a compatible CUDA toolkit and a C++ compiler, then run:
 
+```bash
+python -m pip install --no-build-isolation ./hy3dpaint/custom_rasterizer
+bash hy3dpaint/DifferentiableRenderer/compile_mesh_painter.sh
+python -c 'import torch; from custom_rasterizer import rasterize, interpolate; from hy3dpaint.DifferentiableRenderer.mesh_inpaint_processor import meshVerticeInpaint'
 wget https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth -P hy3dpaint/ckpt
 ```
 
-### Code Usage
+`--no-build-isolation` makes the rasterizer build use the installed CUDA-enabled torch. The mesh painter uses the active `python` (override with `PYTHON=/path/to/python`) and C++ compiler (`CXX`). Rebuild the extensions if you switch Python environments or change the PyTorch/CUDA ABI.
 
-We designed a diffusers-like API to use our shape generation model - Hunyuan3D-Shape and texture synthesis model -
-Hunyuan3D-Paint.
+For the paint pipeline's **Blender OBJ-to-GLB conversion** (`save_glb=True`, the default), also install its original `bpy` 4.0.0 pin from the [official Blender wheel archive](https://download.blender.org/pypi/bpy/). These are CPython 3.10 wheels; the Linux wheel requires x86-64 and glibc 2.28+. Install it separately so Blender's archive is not used for the rest of the requirements:
 
-```python
-import sys
-sys.path.insert(0, './hy3dshape')
-sys.path.insert(0, './hy3dpaint')
-from textureGenPipeline import Hunyuan3DPaintPipeline
-from textureGenPipeline import Hunyuan3DPaintPipeline, Hunyuan3DPaintConfig
-from hy3dshape.pipelines import Hunyuan3DDiTFlowMatchingPipeline
-
-# let's generate a mesh first
-shape_pipeline = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained('tencent/Hunyuan3D-2.1')
-mesh_untextured = shape_pipeline(image='assets/demo.png')[0]
-
-paint_pipeline = Hunyuan3DPaintPipeline(Hunyuan3DPaintConfig(max_num_view=6, resolution=512))
-mesh_textured = paint_pipeline(mesh_path, image_path='assets/demo.png')
+```bash
+# Linux x86-64; on another supported platform select its 4.0.0 cp310 wheel from the same archive.
+python -m pip install https://download.blender.org/pypi/bpy/bpy-4.0.0-cp310-cp310-manylinux_2_28_x86_64.whl
+python -c 'import bpy; print(bpy.app.version_string)'
 ```
 
+For textured OBJ output (`save_glb=False`) or the API/Gradio PBR exporter, skip `bpy`.
+
+### Code Usage
+
+The released `tencent/Hunyuan3D-2.1` shape checkpoint takes **one reference image per object**. A batch of independent images is not multi-view conditioning. The Gradio multi-view controls are for checkpoints configured with a multi-view image processor; renaming a model directory does not enable this capability. The paint stage synthesizes its own views of an existing mesh.
+
+Run this example from the **repository root** after installing the dependencies and downloading the Real-ESRGAN checkpoint above. It writes the shape as a GLB, then paints that mesh and saves a textured OBJ and its material files in the same new directory.
+
+```python
+import os
+import sys
+from tempfile import mkdtemp
+
+sys.path.insert(0, './hy3dshape')
+sys.path.insert(0, './hy3dpaint')
+from torchvision_fix import apply_fix
+apply_fix()
+from hy3dshape.pipelines import Hunyuan3DDiTFlowMatchingPipeline
+from textureGenPipeline import Hunyuan3DPaintConfig, Hunyuan3DPaintPipeline
+
+image_path = 'assets/demo.png'
+mesh_path = os.path.join(mkdtemp(prefix='hy3d-', dir='.'), 'shape.glb')
+shape_pipeline = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained('tencent/Hunyuan3D-2.1')
+mesh = shape_pipeline(image=image_path)[0]
+mesh.export(mesh_path)
+
+config = Hunyuan3DPaintConfig(max_num_view=6, resolution=512)
+config.realesrgan_ckpt_path = 'hy3dpaint/ckpt/RealESRGAN_x4plus.pth'
+paint_pipeline = Hunyuan3DPaintPipeline(config)
+textured_obj = paint_pipeline(mesh_path=mesh_path, image_path=image_path, save_glb=False)
+print(textured_obj)
+```
+
+
+### HTTP API
+
+Follow the [API quickstart](API_DOCUMENTATION.md#local-quickstart) to create and load `HY3D_API_KEY` and, if the checkout is shared, select a private cache before starting the server. The default address is `http://127.0.0.1:8081`. Generation and task status require a bearer key, even locally; `/health` is public. For containers, see the [Docker instructions](docker/README.md).
 
 ### Gradio App
 

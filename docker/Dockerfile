@@ -55,25 +55,30 @@ RUN conda install cuda -c nvidia/label/cuda-12.4.1 -y
 # Update libstdcxx-ng to fix compatibility issues (auto-confirm)
 RUN conda install -c conda-forge libstdcxx-ng -y
 
-RUN pip install torch==2.5.1 torchvision==0.20.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cu124
+RUN python -m pip install torch==2.5.1 torchvision==0.20.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cu124
 
-# Clone Hunyuan3D-2.1 repository
-RUN git clone https://github.com/Tencent-Hunyuan/Hunyuan3D-2.1.git
-
-# Install Python dependencies from modified requirements.txt
-RUN pip install -r Hunyuan3D-2.1/requirements.txt
+# Build from the local checkout. Use the repository root as the build context.
+WORKDIR /workspace/Hunyuan3D-2.1
+COPY requirements.txt ./
+RUN python -m pip install -r requirements.txt && \
+    python -m pip install https://download.blender.org/pypi/bpy/bpy-4.0.0-cp310-cp310-manylinux_2_28_x86_64.whl
+COPY *.py README.md API_DOCUMENTATION.md API_TESTING_SUMMARY.md test_api.ipynb LICENSE Notice.txt ./
+COPY docker/README.md ./docker/
+COPY assets/ ./assets/
+COPY hy3dshape/ ./hy3dshape/
+COPY hy3dpaint/ ./hy3dpaint/
 
 # Install custom_rasterizer
 RUN cd /workspace/Hunyuan3D-2.1/hy3dpaint/custom_rasterizer && \
     # Set compilation environment variables
     export TORCH_CUDA_ARCH_LIST="6.0;6.1;7.0;7.5;8.0;8.6;8.9;9.0" && \
     export CUDA_NVCC_FLAGS="-allow-unsupported-compiler" && \
-    # Install with editable mode
-    pip install -e .
+    # setup.py imports torch; build against the inference environment.
+    python -m pip install --no-build-isolation .
 
 # Install DifferentiableRenderer
-RUN cd /workspace/Hunyuan3D-2.1/hy3dpaint/DifferentiableRenderer && \
-    bash compile_mesh_painter.sh
+RUN bash hy3dpaint/DifferentiableRenderer/compile_mesh_painter.sh && \
+    python -c 'import torch; from custom_rasterizer import rasterize, interpolate; from hy3dpaint.DifferentiableRenderer.mesh_inpaint_processor import meshVerticeInpaint'
 
 # Create ckpt folder in hy3dpaint and download RealESRGAN model
 RUN cd /workspace/Hunyuan3D-2.1/hy3dpaint && \
@@ -88,9 +93,6 @@ RUN cd /workspace/Hunyuan3D-2.1/hy3dpaint && \
 RUN cd /workspace/Hunyuan3D-2.1/hy3dpaint/utils && \
     sed -i 's/custom_pipeline = config\.custom_pipeline/custom_pipeline = os.path.join(os.path.dirname(__file__),"..","hunyuanpaintpbr")/' multiview_utils.py
 
-# Set working directory to the cloned repository
-WORKDIR /workspace/Hunyuan3D-2.1
-
 # Set global library paths to ensure proper linking at runtime
 ENV LD_LIBRARY_PATH="/workspace/miniconda3/envs/hunyuan3d21/lib:${LD_LIBRARY_PATH}"
 
@@ -100,15 +102,14 @@ RUN apt-get install -y libxi6 libgconf-2-4 libxkbcommon-x11-0 libsm6 libxext6 li
 RUN echo "conda activate hunyuan3d21" >> ~/.bashrc
 SHELL ["/bin/bash", "--login", "-c"]
 
-#exposing 7860 port
-EXPOSE 7860
+# API and optional Gradio demo, respectively. Publish only on host loopback.
+EXPOSE 8081 7860
 
 # Cleanup
 RUN rm -f /workspace/*.zip && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
 
-# Set default command
-WORKDIR /workspace/Hunyuan3D-2.1
-RUN mkdir gradio_cache
-CMD ["python", "api_server.py"]
+# Bind inside the container; the host publishes 127.0.0.1:8081:8081.
+RUN mkdir -p gradio_cache
+CMD ["python", "api_server.py", "--host", "0.0.0.0"]

@@ -28,15 +28,20 @@ from .camera_utils import (
     get_perspective_projection_matrix,
 )
 
-try:
-    from .mesh_utils import load_mesh, save_mesh
-except:
-    print("Bpy IO CAN NOT BE Imported!!!")
+from .mesh_utils import load_mesh, save_mesh
 
-try:
-    from .mesh_inpaint_processor import meshVerticeInpaint  # , meshVerticeColor
-except:
-    print("InPaint Function CAN NOT BE Imported!!!")
+
+def require_mesh_inpaint():
+    """Load the paint-only extension without blocking standalone rendering."""
+    try:
+        from .mesh_inpaint_processor import meshVerticeInpaint
+    except (ImportError, OSError) as exc:
+        raise ImportError(
+            "Texture vertex inpainting requires mesh_inpaint_processor.meshVerticeInpaint. "
+            "Activate the inference Python environment and run "
+            "'bash hy3dpaint/DifferentiableRenderer/compile_mesh_painter.sh' from the repository root."
+        ) from exc
+    return meshVerticeInpaint
 
 
 class RenderMode(Enum):
@@ -1041,7 +1046,7 @@ class MeshRender:
             raise Exception("PIL format not supported for alpha rendering")
         return _format_output(image, return_type)
 
-    def uv_feature_map(self, vert_feat, bg=None):
+    def uv_feature_map(self, vert_feat, bg=None, *, resolution=None):
         """
         Map per-vertex features to UV texture space using mesh topology.
         
@@ -1056,7 +1061,9 @@ class MeshRender:
         vtx_uv = torch.cat([vtx_uv, torch.zeros_like(self.vtx_uv)], dim=1).unsqueeze(0)
         vtx_uv[..., -1] = 1
         uv_idx = self.uv_idx
-        rast_out, rast_out_db = self.raster_rasterize(vtx_uv, uv_idx, resolution=self.texture_size)
+        if resolution is None:
+            resolution = self.texture_size
+        rast_out, rast_out_db = self.raster_rasterize(vtx_uv, uv_idx, resolution=resolution)
         feat_map, _ = self.raster_interpolate(vert_feat[None, ...], rast_out, uv_idx)
         feat_map = feat_map[0, ...]
         if bg is not None:
@@ -1136,8 +1143,16 @@ class MeshRender:
         image = image.float().to(self.device)
         resolution = image.shape[:2]
         channel = image.shape[-1]
-        texture = torch.zeros(self.texture_size + (channel,)).to(self.device)
-        cos_map = torch.zeros(self.texture_size + (1,)).to(self.device)
+        method = self.bake_mode if method is None else method
+        if method not in ("back_sample", "linear", "mip-map"):
+            raise ValueError(f"Unknown bake mode: {method}")
+
+        # Grid-put methods use the reversed texture size; back_sample exposes a flat boundary map.
+        def empty_projection():
+            uv_size = self.texture_size if method == "back_sample" else self.texture_size[::-1]
+            boundary_shape = (uv_size[0] * uv_size[1],) if method == "back_sample" else uv_size + (1,)
+            return (image.new_zeros(uv_size + (channel,)), image.new_zeros(uv_size + (1,)),
+                    image.new_zeros(boundary_shape))
 
         proj = self.camera_proj_mat
         r_mv = get_mv_matrix(
@@ -1150,22 +1165,25 @@ class MeshRender:
         pos_clip = transform_pos(proj, pos_camera)
         pos_camera = pos_camera[:, :3] / pos_camera[:, 3:4]
 
+        rast_out, _ = self.raster_rasterize(pos_clip, self.pos_idx, resolution=resolution)
+        visible_mask = torch.clamp(rast_out[..., -1:], 0, 1)[0, ...]
+        if not visible_mask.any():
+            return empty_projection()
+
         v0 = pos_camera[self.pos_idx[:, 0], :]
         v1 = pos_camera[self.pos_idx[:, 1], :]
         v2 = pos_camera[self.pos_idx[:, 2], :]
         face_normals = F.normalize(torch.cross(v1 - v0, v2 - v0, dim=-1), dim=-1)
-
         tex_depth = pos_camera[:, 2].reshape(1, -1, 1).contiguous()
-        rast_out, rast_out_db = self.raster_rasterize(pos_clip, self.pos_idx, resolution=resolution)
-        visible_mask = torch.clamp(rast_out[..., -1:], 0, 1)[0, ...]
 
-        if self.shader_type == "vertex":
+        if self.shader_type == "vertex" or method == "mip-map":
             vertex_normals = trimesh.geometry.mean_vertex_normals(
                 vertex_count=self.vtx_pos.shape[0],
                 faces=self.pos_idx.cpu(),
                 face_normals=face_normals.cpu(),
             )
             vertex_normals = torch.from_numpy(vertex_normals).float().to(self.device).contiguous()
+        if self.shader_type == "vertex":
             normal, _ = self.raster_interpolate(vertex_normals[None, ...], rast_out, self.pos_idx)
         elif self.shader_type == "face":
             tri_ids = rast_out[..., 3]
@@ -1179,9 +1197,10 @@ class MeshRender:
         depth, _ = self.raster_interpolate(tex_depth, rast_out, self.pos_idx)
         depth = depth[0, ...]
 
-        depth_max, depth_min = depth[visible_mask > 0].max(), depth[visible_mask > 0].min()
-        depth_normalized = (depth - depth_min) / (depth_max - depth_min)
-        depth_image = depth_normalized * visible_mask  # Mask out background.
+        depth_min, depth_max = torch.aminmax(depth[visible_mask > 0])
+        depth_range = depth_max - depth_min
+        # Constant visible depth has no internal depth edges. Preserve every nonzero range.
+        depth_image = ((depth - depth_min) * visible_mask) / torch.where(depth_range == 0, 1.0, depth_range)
 
         sketch_image = self.render_sketch_from_depth(depth_image)
 
@@ -1207,10 +1226,10 @@ class MeshRender:
             sketch_image = (sketch_image > 0).float()  # 二值化
             sketch_image = sketch_image.squeeze(0).permute(1, 2, 0)
             visible_mask = visible_mask * (sketch_image < 0.5)
+            if not visible_mask.any():
+                return empty_projection()
 
         cos_image[visible_mask == 0] = 0
-
-        method = self.bake_mode if method is None else method
 
         if method == "linear":
             proj_mask = (visible_mask != 0).view(-1)
@@ -1231,17 +1250,20 @@ class MeshRender:
             texture = mipmap_linear_grid_put_2d(
                 self.texture_size[1], self.texture_size[0], uv[..., [1, 0]], image, min_resolution=128
             )
-            cos_map = mipmap_linear_grid_put_2d(
-                self.texture_size[1], self.texture_size[0], uv[..., [1, 0]], cos_image, min_resolution=256
+            sketch_image = sketch_image.reshape(-1, 1)[proj_mask]
+            maps = mipmap_linear_grid_put_2d(
+                self.texture_size[1], self.texture_size[0], uv[..., [1, 0]],
+                torch.cat((cos_image, sketch_image), dim=-1), min_resolution=256
             )
+            cos_map, boundary_map = maps[..., :1], maps[..., 1:]
 
-            if self.vtx_map is not None:
+            if getattr(self, "vtx_map", None) is not None:
                 vertex_normals = vertex_normals[self.vtx_map, :]
-            normal_map = self.uv_feature_map(vertex_normals)
+            normal_map = self.uv_feature_map(vertex_normals, resolution=cos_map.shape[:2])
             cos_map_uv = torch.nn.functional.cosine_similarity(lookat, normal_map.view(-1, 3))  # .abs()
             cos_map_uv = cos_map_uv.view(1, 1, normal_map.shape[0], normal_map.shape[1])
             cos_map_uv = torch.nn.functional.max_pool2d(cos_map_uv, kernel_size=3, stride=1, padding=1)
-            cos_map_uv = cos_map_uv.reshape(self.texture_size[0], self.texture_size[1], 1)
+            cos_map_uv = cos_map_uv.reshape_as(cos_map)
             cos_map_uv[cos_map_uv < cos_thres] = 0
             # cos_map = torch.min(cos_map, cos_map_uv)
             cos_map[cos_map_uv < cos_thres] = 0
@@ -1310,8 +1332,6 @@ class MeshRender:
             cos_map = cos_map.view(self.texture_size[0], self.texture_size[1], 1)
             # texture = torch.clamp(texture,0,1)
 
-        else:
-            raise f"No bake mode {method}"
         return texture, cos_map, boundary_map
 
     def bake_texture(self, colors, elevs, azims, camera_distance=None, center=None, exp=6, weights=None):
@@ -1332,24 +1352,17 @@ class MeshRender:
         """
         if isinstance(colors, torch.Tensor):
             colors = [colors[i, ...].float().permute(1, 2, 0) for i in range(colors.shape[0])]
-        else:
-            for i in range(len(colors)):
-                if isinstance(colors[i], Image.Image):
-                    colors[i] = torch.tensor(np.array(colors[i]) / 255.0, device=self.device).float()
         if weights is None:
             weights = [1.0 for _ in range(len(colors))]
-        textures = []
-        cos_maps = []
-        for color, elev, azim, weight in zip(colors, elevs, azims, weights):
-            texture, cos_map, _ = self.back_project(color, elev, azim, camera_distance, center)
-            cos_map = weight * (cos_map**exp)
-            textures.append(texture)
-            cos_maps.append(cos_map)
+        def projected_views():
+            for color, elev, azim, weight in zip(colors, elevs, azims, weights):
+                texture, cos_map, _ = self.back_project(color, elev, azim, camera_distance, center)
+                if exp <= 0 and not cos_map.any():
+                    continue  # 0**0 must not turn an empty view into coverage.
+                yield texture, weight * (cos_map**exp)
 
-        texture_merge, trust_map_merge = self.fast_bake_texture(textures, cos_maps)
-        return texture_merge, trust_map_merge
+        return self._merge_texture_views(projected_views())
 
-    @torch.no_grad()
     def fast_bake_texture(self, textures, cos_maps):
         """
         Efficiently merge multiple textures using cosine-weighted blending.
@@ -1363,19 +1376,30 @@ class MeshRender:
             Tuple of (merged_texture, valid_mask) tensors
         """
 
-        channel = textures[0].shape[-1]
-        texture_merge = torch.zeros(self.texture_size + (channel,)).to(self.device)
-        trust_map_merge = torch.zeros(self.texture_size + (1,)).to(self.device)
-        for texture, cos_map in zip(textures, cos_maps):
-            view_sum = (cos_map > 0).sum()
-            painted_sum = ((cos_map > 0) * (trust_map_merge > 0)).sum()
-            if painted_sum / view_sum > 0.99:
+        return self._merge_texture_views(zip(textures, cos_maps))
+
+    @torch.no_grad()
+    def _merge_texture_views(self, views):
+        texture_merge = trust_map_merge = None
+        for texture, cos_map in views:
+            covered = cos_map > 0
+            view_sum = covered.sum()
+            if view_sum == 0:
                 continue
+            if trust_map_merge is None:
+                texture_merge = torch.zeros_like(texture, dtype=torch.float32)
+                trust_map_merge = torch.zeros_like(cos_map, dtype=torch.float32)
+            else:
+                painted_sum = (covered & (trust_map_merge > 0)).sum()
+                if painted_sum / view_sum > 0.99:
+                    continue
             texture_merge += texture * cos_map
             trust_map_merge += cos_map
-        texture_merge = texture_merge / torch.clamp(trust_map_merge, min=1e-8)
 
-        return texture_merge, trust_map_merge > 1e-8
+        valid_mask = None if trust_map_merge is None else trust_map_merge > 1e-8
+        if valid_mask is None or not valid_mask.any():
+            raise ValueError("No views contributed to the texture bake; check mesh visibility and view weights.")
+        return texture_merge / torch.clamp(trust_map_merge, min=1e-8), valid_mask
 
     @torch.no_grad()
     def uv_inpaint(self, texture, mask, vertex_inpaint=True, method="NS", return_float=False):
@@ -1404,8 +1428,9 @@ class MeshRender:
             mask = (mask.squeeze(-1).cpu().numpy() * 255).astype(np.uint8)
 
         if vertex_inpaint:
+            inpaint = require_mesh_inpaint()
             vtx_pos, pos_idx, vtx_uv, uv_idx = self.get_mesh()
-            texture_np, mask = meshVerticeInpaint(texture_np, mask, vtx_pos, vtx_uv, pos_idx, uv_idx)
+            texture_np, mask = inpaint(texture_np, mask, vtx_pos, vtx_uv, pos_idx, uv_idx)
 
         if method == "NS":
             texture_np = cv2.inpaint((texture_np * 255).astype(np.uint8), 255 - mask, 3, cv2.INPAINT_NS)

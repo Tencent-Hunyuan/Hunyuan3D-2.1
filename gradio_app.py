@@ -229,21 +229,17 @@ def _gen_shape(
     num_chunks=200000,
     randomize_seed: bool = False,
 ):
-    if not MV_MODE and image is None and caption is None:
-        raise gr.Error("Please provide either a caption or an image.")
+    views = {name: view for name, view in (
+        ('front', mv_image_front), ('back', mv_image_back), ('left', mv_image_left), ('right', mv_image_right)
+    ) if view is not None}
     if MV_MODE:
-        if mv_image_front is None and mv_image_back is None \
-            and mv_image_left is None and mv_image_right is None:
+        if not views:
             raise gr.Error("Please provide at least one view image.")
-        image = {}
-        if mv_image_front:
-            image['front'] = mv_image_front
-        if mv_image_back:
-            image['back'] = mv_image_back
-        if mv_image_left:
-            image['left'] = mv_image_left
-        if mv_image_right:
-            image['right'] = mv_image_right
+        image = views
+    elif views or isinstance(image, dict):
+        raise gr.Error("The loaded shape model takes one reference image per object, not multiple views.")
+    elif image is None and caption is None:
+        raise gr.Error("Please provide either a caption or an image.")
 
     seed = int(randomize_seed_fn(seed, randomize_seed))
 
@@ -319,7 +315,8 @@ def _gen_shape(
     stats['number_of_vertices'] = mesh.vertices.shape[0]
 
     stats['time'] = time_meta
-    main_image = image if not MV_MODE else image['front']
+    # The front view is first when supplied; other single-view subsets are valid too.
+    main_image = next(iter(image.values())) if MV_MODE else image
     return mesh, main_image, save_folder, stats, seed
 
 @spaces.GPU(duration=60)
@@ -491,7 +488,7 @@ def build_app():
 
         with gr.Row():
             with gr.Column(scale=3):
-                with gr.Tabs(selected='tab_img_prompt') as tabs_prompt:
+                with gr.Tabs(selected='tab_mv_prompt' if MV_MODE else 'tab_img_prompt') as tabs_prompt:
                     with gr.Tab('Image Prompt', id='tab_img_prompt', visible=not MV_MODE) as tab_ip:
                         image = gr.Image(label='Image', type='pil', image_mode='RGBA', height=290)
                         caption = gr.State(None)
@@ -499,7 +496,7 @@ def build_app():
 #                        caption = gr.Textbox(label='Text Prompt',
 #                                             placeholder='HunyuanDiT will be used to generate image.',
 #                                             info='Example: A 3D model of a cute cat, white background')
-                    with gr.Tab('MultiView Prompt', visible=MV_MODE) as tab_mv:
+                    with gr.Tab('MultiView Prompt', id='tab_mv_prompt', visible=MV_MODE) as tab_mv:
                         # gr.Label('Please upload at least one front image.')
                         with gr.Row():
                             mv_image_front = gr.Image(label='Front', type='pil', image_mode='RGBA', height=140,
@@ -753,10 +750,8 @@ if __name__ == '__main__':
     os.makedirs(SAVE_DIR, exist_ok=True)
 
     CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
-    MV_MODE = 'mv' in args.model_path
     TURBO_MODE = 'turbo' in args.subfolder
 
-    HTML_HEIGHT = 690 if MV_MODE else 650
     HTML_WIDTH = 500
     HTML_OUTPUT_PLACEHOLDER = f"""
     <div style='height: {650}px; width: 100%; border-radius: 8px; border-color: #e5e7eb; border-style: solid; border-width: 1px; display: flex; justify-content: center; align-items: center;'>
@@ -838,6 +833,8 @@ if __name__ == '__main__':
         use_safetensors=False,
         device=args.device,
     )
+    MV_MODE = getattr(i23d_worker.image_processor, 'return_view_idx', False)
+    HTML_HEIGHT = 690 if MV_MODE else 650
     if args.enable_flashvdm:
         mc_algo = 'mc' if args.device in ['cpu', 'mps'] else args.mc_algo
         i23d_worker.enable_flashvdm(mc_algo=mc_algo)

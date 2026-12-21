@@ -107,6 +107,9 @@ class ImageProcessorV2:
         return image, mask
 
     def __call__(self, image, border_ratio=0.15, to_tensor=True, **kwargs):
+        if isinstance(image, dict):
+            raise ValueError('This shape model takes one image per object, not a dictionary of views. '
+                             'Joint multi-view generation requires a multi-view checkpoint and processor.')
         if self.border_ratio is not None:
             border_ratio = self.border_ratio
         image, mask = self.load_image(image, border_ratio=border_ratio, to_tensor=to_tensor)
