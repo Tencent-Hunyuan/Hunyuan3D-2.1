@@ -152,6 +152,11 @@ print(textured_obj)
 ```
 
 
+### Optional geometry review before texturing
+
+<!-- Community contribution: optional pre-texture geometry quality example. -->
+The [CPU-only mesh quality example](examples/mesh_quality/README.md) checks a generated shape before UV wrapping and painting. It produces an offline report, preserves the source mesh, and returns a painting input only after the declared checks and exported-file readback pass. Its optional Mesh Repair MCP dependency is installed separately; the default pipeline is unchanged.
+
 ### HTTP API
 
 Follow the [API quickstart](API_DOCUMENTATION.md#local-quickstart) to create and load `HY3D_API_KEY` and, if the checkout is shared, select a private cache before starting the server. The default address is `http://127.0.0.1:8081`. Generation and task status require a bearer key, even locally; `/health` is public. For containers, see the [Docker instructions](docker/README.md).
