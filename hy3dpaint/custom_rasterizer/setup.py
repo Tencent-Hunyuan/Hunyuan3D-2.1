@@ -18,14 +18,27 @@ from torch.utils.cpp_extension import BuildExtension, CUDAExtension, CppExtensio
 
 # build custom rasterizer
 
-custom_rasterizer_module = CUDAExtension(
-    "custom_rasterizer_kernel",
-    [
-        "lib/custom_rasterizer_kernel/rasterizer.cpp",
-        "lib/custom_rasterizer_kernel/grid_neighbor.cpp",
-        "lib/custom_rasterizer_kernel/rasterizer_gpu.cu",
-    ],
-)
+import os
+if torch.cuda.is_available():
+    custom_rasterizer_module = CUDAExtension(
+        "custom_rasterizer_kernel",
+        [
+            "lib/custom_rasterizer_kernel/rasterizer.cpp",
+            "lib/custom_rasterizer_kernel/grid_neighbor.cpp",
+            "lib/custom_rasterizer_kernel/rasterizer_gpu.cu",
+        ],
+        define_macros=[("WITH_CUDA", None)],
+    )
+else:
+    custom_rasterizer_module = CppExtension(
+        "custom_rasterizer_kernel",
+        [
+            "lib/custom_rasterizer_kernel_for_windows/rasterizer.cpp",
+            "lib/custom_rasterizer_kernel_for_windows/grid_neighbor.cpp",
+        ],
+        extra_compile_args=["-O3"],
+        extra_link_args=["-Wl,-rpath," + os.path.join(os.path.dirname(torch.__file__), "lib")],
+    )
 
 setup(
     packages=find_packages(),

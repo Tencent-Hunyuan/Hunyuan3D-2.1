@@ -13,6 +13,7 @@
 # by Tencent in accordance with TENCENT HUNYUAN COMMUNITY LICENSE AGREEMENT.
 
 import numpy as np
+import torch
 from PIL import Image
 
 
@@ -32,6 +33,7 @@ class imageSuperNet:
             pre_pad=0,
             half=True,
             gpu_id=None,
+            device=torch.device(config.device),
         )
         self.upsampler = upsampler
 
