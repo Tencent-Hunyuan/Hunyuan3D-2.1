@@ -26,23 +26,42 @@ GPU, Blender, MCP server or external API are needed for these checks.
 
 ## Connect to the shape and paint stages
 
-In the root README's Python example, insert this after `mesh = shape_pipeline(...)`
-and any postprocessors you have deliberately selected, before exporting/painting:
+In the [root example](../../README.md#code-usage), remove the line that creates
+the temporary `shape.glb` path. Keep shape generation and any postprocessors you
+want. **Replace** `mesh.export(mesh_path)` and the remaining lines with this
+block. Exporting the original mesh again could overwrite the checked OBJ.
 
 ```python
+from pathlib import Path
 from examples.mesh_quality.check import prepare_for_texturing
 
 quality = prepare_for_texturing(
     mesh,
-    "./shape-quality-review",  # Must not already exist.
-    repair=False,             # Inspect first. Set True only for explicit cleanup.
+    "./shape-quality-review",  # Use a new directory for every run.
+    repair=False,              # Opt in to cleanup only when needed.
     acceptance={"require_closed": True, "expected_components": 1},
 )
 if quality["status"] != "ready":
     raise RuntimeError(f"Review geometry before painting: {quality['status']}")
-mesh_path = quality["mesh_path"]
-# Pass mesh_path to your existing Hunyuan3DPaintPipeline call.
+
+config = Hunyuan3DPaintConfig(max_num_view=6, resolution=512)
+config.realesrgan_ckpt_path = 'hy3dpaint/ckpt/RealESRGAN_x4plus.pth'
+paint_pipeline = Hunyuan3DPaintPipeline(config)
+checked_obj = Path(quality["mesh_path"])
+textured_obj = paint_pipeline(
+    mesh_path=str(checked_obj),
+    image_path=image_path,
+    output_mesh_path=str(checked_obj.with_name("textured_mesh.obj")),
+    use_remesh=False,
+    save_glb=False,
+)
+print(textured_obj)
 ```
+
+The [paint pipeline](../../hy3dpaint/textureGenPipeline.py) remeshes its input by
+default. `use_remesh=False` skips that step. The report covers `candidate.obj`
+at handoff. Loading it in Trimesh and unwrapping UVs can still change vertex
+indexing. Check the painted output separately.
 
 Choose requirements for the intended asset before the check. For an intentionally
 open surface, omit `require_closed`. Components are not assumed to be floaters.
